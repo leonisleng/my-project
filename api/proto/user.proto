@@ -1,0 +1,94 @@
+syntax = "proto3";
+
+package api.user.v1;
+
+option go_package = "my-project/api/proto/user/v1;userv1";
+
+// UserService 用户服务
+service UserService {
+  // GetUser 获取用户信息
+  rpc GetUser(GetUserRequest) returns (GetUserResponse);
+  
+  // GetUsers 批量获取用户信息
+  rpc GetUsers(GetUsersRequest) returns (GetUsersResponse);
+  
+  // SearchUsers 搜索用户
+  rpc SearchUsers(SearchUsersRequest) returns (SearchUsersResponse);
+  
+  // CreateUser 创建用户
+  rpc CreateUser(CreateUserRequest) returns (CreateUserResponse);
+  
+  // UpdateUser 更新用户
+  rpc UpdateUser(UpdateUserRequest) returns (UpdateUserResponse);
+}
+
+// User 用户信息
+message User {
+  uint64 id = 1;
+  string username = 2;
+  string email = 3;
+  string nickname = 4;
+  string avatar = 5;
+  int32 status = 6;
+  string created_at = 7;
+}
+
+// GetUserRequest 获取用户请求
+message GetUserRequest {
+  uint64 id = 1;
+}
+
+// GetUserResponse 获取用户响应
+message GetUserResponse {
+  User user = 1;
+}
+
+// GetUsersRequest 批量获取用户请求
+message GetUsersRequest {
+  repeated uint64 ids = 1;
+}
+
+// GetUsersResponse 批量获取用户响应
+message GetUsersResponse {
+  repeated User users = 1;
+}
+
+// SearchUsersRequest 搜索用户请求
+message SearchUsersRequest {
+  string username = 1;
+  string email = 2;
+  string nickname = 3;
+  optional int32 status = 4;
+  string start_time = 5;
+  string end_time = 6;
+}
+
+// SearchUsersResponse 搜索用户响应
+message SearchUsersResponse {
+  repeated User users = 1;
+}
+
+// CreateUserRequest 创建用户请求
+message CreateUserRequest {
+  string username = 1;
+  string email = 2;
+  string password = 3;
+  string nickname = 4;
+}
+
+// CreateUserResponse 创建用户响应
+message CreateUserResponse {
+  User user = 1;
+}
+
+// UpdateUserRequest 更新用户请求
+message UpdateUserRequest {
+  uint64 id = 1;
+  optional string nickname = 2;
+  optional string avatar = 3;
+}
+
+// UpdateUserResponse 更新用户响应
+message UpdateUserResponse {
+  User user = 1;
+}
