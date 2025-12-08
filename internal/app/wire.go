@@ -14,7 +14,10 @@ import (
 func InitApp(cfg *config.Config) (*App, error) {
 	wire.Build(
 		provider.InfraSet,
+		provider.ConcurrencySet,
 		provider.UserSet,
+		provider.ProductSet,
+		provider.OrderSet,
 		NewApp,
 	)
 	return nil, nil

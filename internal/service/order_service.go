@@ -2,301 +2,553 @@ package service
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"time"
 
+	"github.com/go-redis/redis/v8"
+	"github.com/google/uuid"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 
+	"my-project/internal/cache"
+	"my-project/internal/idempotent"
+	"my-project/internal/lock"
 	"my-project/internal/model"
 	"my-project/internal/repository"
 	apperrors "my-project/pkg/errors"
 )
 
-// OrderService handles order business logic
+// OrderService handles order business logic with full concurrency control
 type OrderService struct {
-	orderRepo     *repository.OrderRepository
-	orderItemRepo *repository.OrderItemRepository
-	productRepo   *repository.ProductRepository
-	userRepo      *repository.UserRepository
+	db            *gorm.DB
+	orderRepo     *repository.BaseRepository[model.Order]
+	orderItemRepo *repository.BaseRepository[model.OrderItem]
+	productRepo   *repository.BaseRepository[model.Product]
+	smartCache    *cache.SmartCache
+	locker        *lock.Locker
+	idempotent    *idempotent.Handler
 	logger        *zap.Logger
 }
 
 // NewOrderService creates a new OrderService
 func NewOrderService(
-	orderRepo *repository.OrderRepository,
-	orderItemRepo *repository.OrderItemRepository,
-	productRepo *repository.ProductRepository,
-	userRepo *repository.UserRepository,
+	db *gorm.DB,
+	redisClient *redis.Client,
+	locker *lock.Locker,
+	idempotent *idempotent.Handler,
 	logger *zap.Logger,
 ) *OrderService {
+	config := cache.DefaultSmartCacheConfig("order")
+	config.DefaultTTL = 5 * time.Minute
+	config.TTLJitter = 0.1
+	config.EnableNull = true
+	config.NullTTL = 30 * time.Second
+
 	return &OrderService{
-		orderRepo:     orderRepo,
-		orderItemRepo: orderItemRepo,
-		productRepo:   productRepo,
-		userRepo:      userRepo,
+		db:            db,
+		orderRepo:     repository.NewBaseRepository[model.Order](db),
+		orderItemRepo: repository.NewBaseRepository[model.OrderItem](db),
+		productRepo:   repository.NewBaseRepository[model.Product](db),
+		smartCache:    cache.NewSmartCache(redisClient, config),
+		locker:        locker,
+		idempotent:    idempotent,
 		logger:        logger,
 	}
 }
 
-// -------- Response DTOs --------
+// ===== Request/Response DTOs =====
 
-// ProductInfo 产品简要信息
-type ProductInfo struct {
-	ID    uint    `json:"id"`
-	Name  string  `json:"name"`
-	Price float64 `json:"price"`
+// CreateOrderRequest represents the create order request
+type CreateOrderRequest struct {
+	UserID uint             `json:"user_id" binding:"required"`
+	Items  []OrderItemInput `json:"items" binding:"required,min=1,dive"`
+	Remark string           `json:"remark" binding:"max=500"`
 }
 
-// OrderItemResponse 订单项响应
-type OrderItemResponse struct {
-	ID        uint         `json:"id"`
-	ProductID uint         `json:"product_id"`
-	Quantity  int          `json:"quantity"`
-	Price     float64      `json:"price"`
-	Product   *ProductInfo `json:"product,omitempty"` // 关联的产品信息
+// OrderItemInput represents an order item in the request
+type OrderItemInput struct {
+	ProductID uint `json:"product_id" binding:"required"`
+	Quantity  int  `json:"quantity" binding:"required,gt=0"`
 }
 
-// UserInfo 用户简要信息
-type UserInfo struct {
-	ID       uint   `json:"id"`
-	Username string `json:"username"`
-	Nickname string `json:"nickname"`
+// PayOrderRequest represents the pay order request
+type PayOrderRequest struct {
+	PaymentMethod string `json:"payment_method" binding:"required,oneof=alipay wechat credit_card"`
 }
 
-// OrderResponse 订单响应
+// ListOrderRequest represents the list order request
+type ListOrderRequest struct {
+	Page     int    `form:"page" json:"page"`
+	PageSize int    `form:"page_size" json:"page_size"`
+	UserID   *uint  `form:"user_id" json:"user_id"`
+	Status   *int8  `form:"status" json:"status"`
+	OrderBy  string `form:"order_by" json:"order_by"`
+	Desc     bool   `form:"desc" json:"desc"`
+}
+
+// OrderResponse represents the order response
 type OrderResponse struct {
-	ID         uint                 `json:"id"`
-	OrderNo    string               `json:"order_no"`
-	UserID     uint                 `json:"user_id"`
-	Status     int8                 `json:"status"`
-	Total      float64              `json:"total"`
-	CreatedAt  string               `json:"created_at"`
-	User       *UserInfo            `json:"user,omitempty"`        // 关联的用户信息
-	OrderItems []*OrderItemResponse `json:"order_items,omitempty"` // 关联的订单项
+	ID        uint                 `json:"id"`
+	OrderNo   string               `json:"order_no"`
+	UserID    uint                 `json:"user_id"`
+	Status    int8                 `json:"status"`
+	StatusStr string               `json:"status_str"`
+	Total     float64              `json:"total"`
+	Remark    string               `json:"remark"`
+	PayTime   *string              `json:"pay_time,omitempty"`
+	Items     []*OrderItemResponse `json:"items,omitempty"`
+	CreatedAt string               `json:"created_at"`
+	UpdatedAt string               `json:"updated_at"`
 }
 
-// -------- 核心方法：关联数据组装 --------
+// OrderItemResponse represents an order item in the response
+type OrderItemResponse struct {
+	ID          uint    `json:"id"`
+	ProductID   uint    `json:"product_id"`
+	ProductName string  `json:"product_name,omitempty"`
+	Quantity    int     `json:"quantity"`
+	Price       float64 `json:"price"`
+	Subtotal    float64 `json:"subtotal"`
+}
 
-// GetByID 获取订单详情（包含关联数据）
-func (s *OrderService) GetByID(ctx context.Context, id uint) (*OrderResponse, error) {
-	// 1. 查询订单
-	order, err := s.orderRepo.GetByID(ctx, id)
-	if err != nil {
-		return nil, apperrors.ErrNotFound
+// getStatusStr returns the string representation of order status
+func getStatusStr(status int8) string {
+	switch status {
+	case 0:
+		return "pending"
+	case 1:
+		return "paid"
+	case 2:
+		return "shipped"
+	case 3:
+		return "completed"
+	case -1:
+		return "cancelled"
+	default:
+		return "unknown"
+	}
+}
+
+// toOrderResponse converts an order model to response
+func toOrderResponse(order *model.Order, items []model.OrderItem) *OrderResponse {
+	resp := &OrderResponse{
+		ID:        order.ID,
+		OrderNo:   order.OrderNo,
+		UserID:    order.UserID,
+		Status:    order.Status,
+		StatusStr: getStatusStr(order.Status),
+		Total:     order.Total,
+		Remark:    order.Remark,
+		CreatedAt: order.CreatedAt.Format("2006-01-02 15:04:05"),
+		UpdatedAt: order.UpdatedAt.Format("2006-01-02 15:04:05"),
 	}
 
-	// 2. 组装关联数据
-	return s.assembleOrderResponse(ctx, order, true, true)
+	if order.PayTime != nil {
+		payTimeStr := order.PayTime.Format("2006-01-02 15:04:05")
+		resp.PayTime = &payTimeStr
+	}
+
+	if len(items) > 0 {
+		resp.Items = make([]*OrderItemResponse, len(items))
+		for i, item := range items {
+			resp.Items[i] = &OrderItemResponse{
+				ID:        item.ID,
+				ProductID: item.ProductID,
+				Quantity:  item.Quantity,
+				Price:     item.Price,
+				Subtotal:  item.Price * float64(item.Quantity),
+			}
+		}
+	}
+
+	return resp
 }
 
-// GetUserOrders 获取用户订单列表（包含关联数据）
-func (s *OrderService) GetUserOrders(ctx context.Context, userID uint, page, pageSize int) (*repository.PageResult[*OrderResponse], error) {
-	// 1. 查询订单列表
-	result, err := s.orderRepo.GetUserOrders(ctx, userID, page, pageSize)
+// toOrderResponseList converts order models to response list
+func toOrderResponseList(orders []model.Order) []*OrderResponse {
+	result := make([]*OrderResponse, len(orders))
+	for i := range orders {
+		result[i] = toOrderResponse(&orders[i], nil)
+	}
+	return result
+}
+
+// ===== Order Operations with Concurrency Control =====
+
+// Create creates a new order with full protection:
+// - Idempotency: prevents duplicate order creation
+// - Distributed lock: prevents race conditions per user
+// - Transaction: ensures atomicity
+func (s *OrderService) Create(ctx context.Context, idempotencyKey string, req *CreateOrderRequest) (*OrderResponse, error) {
+	// Use idempotency to prevent duplicate orders
+	result, err := s.idempotent.Execute(ctx, "order:create:"+idempotencyKey, func() (any, error) {
+		return s.createOrderInternal(ctx, req)
+	})
+
 	if err != nil {
-		s.logger.Error("failed to get user orders", zap.Error(err))
+		if errors.Is(err, idempotent.ErrDuplicateRequest) {
+			// Return the previous result
+			var prevOrder OrderResponse
+			if getErr := s.idempotent.GetResult(ctx, "order:create:"+idempotencyKey, &prevOrder); getErr == nil {
+				return &prevOrder, nil
+			}
+			return nil, apperrors.NewWithHTTP(apperrors.CodeInvalidParam, 409, "order already created")
+		}
+		if errors.Is(err, idempotent.ErrRequestInProgress) {
+			return nil, apperrors.NewWithHTTP(apperrors.CodeInvalidParam, 409, "order creation in progress")
+		}
+		return nil, err
+	}
+
+	if order, ok := result.(*OrderResponse); ok {
+		return order, nil
+	}
+
+	return nil, apperrors.ErrInternalError
+}
+
+// createOrderInternal handles the actual order creation logic
+func (s *OrderService) createOrderInternal(ctx context.Context, req *CreateOrderRequest) (*OrderResponse, error) {
+	// Use distributed lock to prevent race conditions for the same user
+	lockKey := fmt.Sprintf("user:order:%d", req.UserID)
+
+	var orderResp *OrderResponse
+
+	err := s.locker.WithLockRetry(ctx, lockKey, 30*time.Second, 100*time.Millisecond, 5, func() error {
+		// Use transaction for atomicity
+		return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			productRepo := repository.NewBaseRepository[model.Product](tx)
+			orderRepo := repository.NewBaseRepository[model.Order](tx)
+			orderItemRepo := repository.NewBaseRepository[model.OrderItem](tx)
+
+			// Calculate total and validate products
+			var total float64
+			productPrices := make(map[uint]float64)
+
+			for _, item := range req.Items {
+				product, err := productRepo.GetByID(ctx, item.ProductID)
+				if err != nil {
+					if errors.Is(err, gorm.ErrRecordNotFound) {
+						return apperrors.NewWithHTTP(apperrors.CodeInvalidParam, 400,
+							fmt.Sprintf("product %d not found", item.ProductID))
+					}
+					return apperrors.ErrDatabaseError
+				}
+
+				if product.Status != 1 {
+					return apperrors.NewWithHTTP(apperrors.CodeInvalidParam, 400,
+						fmt.Sprintf("product %d is not available", item.ProductID))
+				}
+
+				if product.Stock < item.Quantity {
+					return apperrors.NewWithHTTP(apperrors.CodeInvalidParam, 400,
+						fmt.Sprintf("insufficient stock for product %d", item.ProductID))
+				}
+
+				productPrices[item.ProductID] = product.Price
+				total += product.Price * float64(item.Quantity)
+
+				// Deduct stock
+				if err := productRepo.UpdateFields(ctx, item.ProductID, map[string]any{
+					"stock": gorm.Expr("stock - ?", item.Quantity),
+				}); err != nil {
+					return apperrors.ErrDatabaseError
+				}
+			}
+
+			// Create order
+			order := &model.Order{
+				OrderNo: generateOrderNo(),
+				UserID:  req.UserID,
+				Status:  0, // pending
+				Total:   total,
+				Remark:  req.Remark,
+			}
+
+			if err := orderRepo.Create(ctx, order); err != nil {
+				return apperrors.ErrDatabaseError
+			}
+
+			// Create order items
+			orderItems := make([]model.OrderItem, len(req.Items))
+			for i, item := range req.Items {
+				orderItems[i] = model.OrderItem{
+					OrderID:   order.ID,
+					ProductID: item.ProductID,
+					Quantity:  item.Quantity,
+					Price:     productPrices[item.ProductID],
+				}
+			}
+
+			if err := orderItemRepo.CreateBatch(ctx, orderItems); err != nil {
+				return apperrors.ErrDatabaseError
+			}
+
+			orderResp = toOrderResponse(order, orderItems)
+			return nil
+		})
+	})
+
+	if err != nil {
+		if errors.Is(err, lock.ErrLockNotAcquired) {
+			return nil, apperrors.NewWithHTTP(apperrors.CodeInvalidParam, 409, "please wait, another order is being processed")
+		}
+		return nil, err
+	}
+
+	s.logger.Info("order created", zap.String("order_no", orderResp.OrderNo), zap.Uint("user_id", req.UserID))
+	return orderResp, nil
+}
+
+// GetByID retrieves an order by ID with caching
+func (s *OrderService) GetByID(ctx context.Context, id uint) (*OrderResponse, error) {
+	cacheKey := fmt.Sprintf("id:%d", id)
+
+	var order model.Order
+	err := s.smartCache.GetOrLoad(ctx, cacheKey, &order, func() (any, error) {
+		o, err := s.orderRepo.GetByID(ctx, id)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		return o, nil
+	})
+
+	if err != nil {
+		if errors.Is(err, redis.Nil) {
+			return nil, apperrors.ErrNotFound
+		}
 		return nil, apperrors.ErrDatabaseError
 	}
 
-	// 2. 批量组装关联数据
-	responses, err := s.assembleOrderListResponse(ctx, result.List, false, true)
+	if order.ID == 0 {
+		return nil, apperrors.ErrNotFound
+	}
+
+	// Get order items
+	items, err := s.orderItemRepo.GetAll(ctx, repository.WhereEqual("order_id", id))
+	if err != nil {
+		return nil, apperrors.ErrDatabaseError
+	}
+
+	return toOrderResponse(&order, items), nil
+}
+
+// GetByOrderNo retrieves an order by order number
+func (s *OrderService) GetByOrderNo(ctx context.Context, orderNo string) (*OrderResponse, error) {
+	cacheKey := fmt.Sprintf("no:%s", orderNo)
+
+	var order model.Order
+	err := s.smartCache.GetOrLoad(ctx, cacheKey, &order, func() (any, error) {
+		o, err := s.orderRepo.GetOne(ctx, repository.WhereEqual("order_no", orderNo))
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		return o, nil
+	})
+
+	if err != nil {
+		if errors.Is(err, redis.Nil) {
+			return nil, apperrors.ErrNotFound
+		}
+		return nil, apperrors.ErrDatabaseError
+	}
+
+	if order.ID == 0 {
+		return nil, apperrors.ErrNotFound
+	}
+
+	// Get order items
+	items, err := s.orderItemRepo.GetAll(ctx, repository.WhereEqual("order_id", order.ID))
+	if err != nil {
+		return nil, apperrors.ErrDatabaseError
+	}
+
+	return toOrderResponse(&order, items), nil
+}
+
+// Pay processes payment for an order with idempotency protection
+func (s *OrderService) Pay(ctx context.Context, orderID uint, idempotencyKey string, req *PayOrderRequest) (*OrderResponse, error) {
+	result, err := s.idempotent.Execute(ctx, "order:pay:"+idempotencyKey, func() (any, error) {
+		return s.payOrderInternal(ctx, orderID, req)
+	})
+
+	if err != nil {
+		if errors.Is(err, idempotent.ErrDuplicateRequest) {
+			// Payment already processed, get the order
+			return s.GetByID(ctx, orderID)
+		}
+		if errors.Is(err, idempotent.ErrRequestInProgress) {
+			return nil, apperrors.NewWithHTTP(apperrors.CodeInvalidParam, 409, "payment in progress")
+		}
+		return nil, err
+	}
+
+	if order, ok := result.(*OrderResponse); ok {
+		return order, nil
+	}
+
+	return nil, apperrors.ErrInternalError
+}
+
+// payOrderInternal handles the actual payment logic
+func (s *OrderService) payOrderInternal(ctx context.Context, orderID uint, req *PayOrderRequest) (*OrderResponse, error) {
+	lockKey := fmt.Sprintf("order:pay:%d", orderID)
+
+	var orderResp *OrderResponse
+
+	err := s.locker.WithLock(ctx, lockKey, 30*time.Second, func() error {
+		order, err := s.orderRepo.GetByID(ctx, orderID)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return apperrors.ErrNotFound
+			}
+			return apperrors.ErrDatabaseError
+		}
+
+		if order.Status != 0 {
+			return apperrors.NewWithHTTP(apperrors.CodeInvalidParam, 400, "order cannot be paid")
+		}
+
+		// Process payment (mock)
+		now := time.Now()
+		if err := s.orderRepo.UpdateFields(ctx, orderID, map[string]any{
+			"status":   1, // paid
+			"pay_time": now,
+		}); err != nil {
+			return apperrors.ErrDatabaseError
+		}
+
+		order.Status = 1
+		order.PayTime = &now
+
+		// Invalidate cache
+		_ = s.smartCache.Invalidate(ctx, fmt.Sprintf("id:%d", orderID))
+		_ = s.smartCache.Invalidate(ctx, fmt.Sprintf("no:%s", order.OrderNo))
+
+		items, _ := s.orderItemRepo.GetAll(ctx, repository.WhereEqual("order_id", orderID))
+		orderResp = toOrderResponse(order, items)
+
+		return nil
+	})
+
 	if err != nil {
 		return nil, err
 	}
 
+	s.logger.Info("order paid", zap.Uint("order_id", orderID))
+	return orderResp, nil
+}
+
+// Cancel cancels an order and restores stock
+func (s *OrderService) Cancel(ctx context.Context, orderID uint) (*OrderResponse, error) {
+	lockKey := fmt.Sprintf("order:cancel:%d", orderID)
+
+	var orderResp *OrderResponse
+
+	err := s.locker.WithLock(ctx, lockKey, 30*time.Second, func() error {
+		return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			orderRepo := repository.NewBaseRepository[model.Order](tx)
+			orderItemRepo := repository.NewBaseRepository[model.OrderItem](tx)
+			productRepo := repository.NewBaseRepository[model.Product](tx)
+
+			order, err := orderRepo.GetByID(ctx, orderID)
+			if err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return apperrors.ErrNotFound
+				}
+				return apperrors.ErrDatabaseError
+			}
+
+			if order.Status != 0 {
+				return apperrors.NewWithHTTP(apperrors.CodeInvalidParam, 400, "only pending orders can be cancelled")
+			}
+
+			// Get order items
+			items, err := orderItemRepo.GetAll(ctx, repository.WhereEqual("order_id", orderID))
+			if err != nil {
+				return apperrors.ErrDatabaseError
+			}
+
+			// Restore stock for each item
+			for _, item := range items {
+				if err := productRepo.UpdateFields(ctx, item.ProductID, map[string]any{
+					"stock": gorm.Expr("stock + ?", item.Quantity),
+				}); err != nil {
+					return apperrors.ErrDatabaseError
+				}
+			}
+
+			// Update order status
+			if err := orderRepo.UpdateFields(ctx, orderID, map[string]any{
+				"status": -1, // cancelled
+			}); err != nil {
+				return apperrors.ErrDatabaseError
+			}
+
+			order.Status = -1
+
+			// Invalidate cache
+			_ = s.smartCache.Invalidate(ctx, fmt.Sprintf("id:%d", orderID))
+			_ = s.smartCache.Invalidate(ctx, fmt.Sprintf("no:%s", order.OrderNo))
+
+			orderResp = toOrderResponse(order, items)
+			return nil
+		})
+	})
+
+	if err != nil {
+		return nil, err
+	}
+
+	s.logger.Info("order cancelled", zap.Uint("order_id", orderID))
+	return orderResp, nil
+}
+
+// List retrieves orders with filters and pagination
+func (s *OrderService) List(ctx context.Context, req *ListOrderRequest) (*repository.PageResult[*OrderResponse], error) {
+	var opts []repository.QueryOption
+
+	if req.UserID != nil {
+		opts = append(opts, repository.WhereEqual("user_id", *req.UserID))
+	}
+
+	if req.Status != nil {
+		opts = append(opts, repository.WhereEqual("status", *req.Status))
+	}
+
+	orderField := "created_at"
+	if req.OrderBy != "" {
+		allowedFields := map[string]bool{
+			"id": true, "created_at": true, "updated_at": true, "total": true, "status": true,
+		}
+		if allowedFields[req.OrderBy] {
+			orderField = req.OrderBy
+		}
+	}
+	opts = append(opts, repository.OrderBy(orderField, req.Desc))
+
+	result, err := s.orderRepo.GetPage(ctx, req.Page, req.PageSize, opts...)
+	if err != nil {
+		s.logger.Error("failed to list orders", zap.Error(err))
+		return nil, apperrors.ErrDatabaseError
+	}
+
 	return &repository.PageResult[*OrderResponse]{
-		List:     responses,
+		List:     toOrderResponseList(result.List),
 		Total:    result.Total,
 		Page:     result.Page,
 		PageSize: result.PageSize,
 	}, nil
 }
 
-// -------- 数据组装方法 --------
-
-// assembleOrderResponse 组装单个订单响应
-func (s *OrderService) assembleOrderResponse(ctx context.Context, order *model.Order, withUser, withItems bool) (*OrderResponse, error) {
-	resp := &OrderResponse{
-		ID:        order.ID,
-		OrderNo:   order.OrderNo,
-		UserID:    order.UserID,
-		Status:    order.Status,
-		Total:     order.Total,
-		CreatedAt: order.CreatedAt.Format("2006-01-02 15:04:05"),
-	}
-
-	// 关联用户
-	if withUser {
-		user, err := s.userRepo.GetByID(ctx, order.UserID)
-		if err == nil && user != nil {
-			resp.User = &UserInfo{
-				ID:       user.ID,
-				Username: user.Username,
-				Nickname: user.Nickname,
-			}
-		}
-	}
-
-	// 关联订单项和产品
-	if withItems {
-		items, err := s.assembleOrderItems(ctx, order.ID)
-		if err == nil {
-			resp.OrderItems = items
-		}
-	}
-
-	return resp, nil
-}
-
-// assembleOrderListResponse 批量组装订单响应（优化：减少查询次数）
-func (s *OrderService) assembleOrderListResponse(ctx context.Context, orders []model.Order, withUser, withItems bool) ([]*OrderResponse, error) {
-	if len(orders) == 0 {
-		return []*OrderResponse{}, nil
-	}
-
-	// 收集所有需要查询的 ID
-	orderIDs := make([]uint, len(orders))
-	userIDs := make([]uint, 0, len(orders))
-	userIDSet := make(map[uint]bool)
-
-	for i, order := range orders {
-		orderIDs[i] = order.ID
-		if !userIDSet[order.UserID] {
-			userIDSet[order.UserID] = true
-			userIDs = append(userIDs, order.UserID)
-		}
-	}
-
-	// 批量查询用户
-	var userMap map[uint]*model.User
-	if withUser && len(userIDs) > 0 {
-		users, err := s.userRepo.GetAll(ctx, repository.WhereIn("id", userIDs))
-		if err == nil {
-			userMap = make(map[uint]*model.User, len(users))
-			for i := range users {
-				userMap[users[i].ID] = &users[i]
-			}
-		}
-	}
-
-	// 批量查询订单项
-	var orderItemsMap map[uint][]model.OrderItem
-	var productMap map[uint]*model.Product
-	if withItems {
-		// 查询所有订单项
-		orderItemsMap, _ = s.orderItemRepo.GetMapByOrderIDs(ctx, orderIDs)
-
-		// 收集所有产品 ID
-		productIDSet := make(map[uint]bool)
-		for _, items := range orderItemsMap {
-			for _, item := range items {
-				productIDSet[item.ProductID] = true
-			}
-		}
-		productIDs := make([]uint, 0, len(productIDSet))
-		for id := range productIDSet {
-			productIDs = append(productIDs, id)
-		}
-
-		// 批量查询产品
-		if len(productIDs) > 0 {
-			productMap, _ = s.productRepo.GetMapByIDs(ctx, productIDs)
-		}
-	}
-
-	// 组装响应
-	responses := make([]*OrderResponse, len(orders))
-	for i, order := range orders {
-		resp := &OrderResponse{
-			ID:        order.ID,
-			OrderNo:   order.OrderNo,
-			UserID:    order.UserID,
-			Status:    order.Status,
-			Total:     order.Total,
-			CreatedAt: order.CreatedAt.Format("2006-01-02 15:04:05"),
-		}
-
-		// 关联用户
-		if withUser && userMap != nil {
-			if user, ok := userMap[order.UserID]; ok {
-				resp.User = &UserInfo{
-					ID:       user.ID,
-					Username: user.Username,
-					Nickname: user.Nickname,
-				}
-			}
-		}
-
-		// 关联订单项
-		if withItems && orderItemsMap != nil {
-			items := orderItemsMap[order.ID]
-			resp.OrderItems = make([]*OrderItemResponse, len(items))
-			for j, item := range items {
-				itemResp := &OrderItemResponse{
-					ID:        item.ID,
-					ProductID: item.ProductID,
-					Quantity:  item.Quantity,
-					Price:     item.Price,
-				}
-				// 关联产品
-				if productMap != nil {
-					if product, ok := productMap[item.ProductID]; ok {
-						itemResp.Product = &ProductInfo{
-							ID:    product.ID,
-							Name:  product.Name,
-							Price: product.Price,
-						}
-					}
-				}
-				resp.OrderItems[j] = itemResp
-			}
-		}
-
-		responses[i] = resp
-	}
-
-	return responses, nil
-}
-
-// assembleOrderItems 组装单个订单的订单项
-func (s *OrderService) assembleOrderItems(ctx context.Context, orderID uint) ([]*OrderItemResponse, error) {
-	// 查询订单项
-	items, err := s.orderItemRepo.GetByOrderID(ctx, orderID)
-	if err != nil {
-		return nil, err
-	}
-
-	if len(items) == 0 {
-		return []*OrderItemResponse{}, nil
-	}
-
-	// 收集产品 ID
-	productIDs := make([]uint, len(items))
-	for i, item := range items {
-		productIDs[i] = item.ProductID
-	}
-
-	// 批量查询产品
-	productMap, _ := s.productRepo.GetMapByIDs(ctx, productIDs)
-
-	// 组装响应
-	responses := make([]*OrderItemResponse, len(items))
-	for i, item := range items {
-		resp := &OrderItemResponse{
-			ID:        item.ID,
-			ProductID: item.ProductID,
-			Quantity:  item.Quantity,
-			Price:     item.Price,
-		}
-		if productMap != nil {
-			if product, ok := productMap[item.ProductID]; ok {
-				resp.Product = &ProductInfo{
-					ID:    product.ID,
-					Name:  product.Name,
-					Price: product.Price,
-				}
-			}
-		}
-		responses[i] = resp
-	}
-
-	return responses, nil
+// generateOrderNo generates a unique order number
+func generateOrderNo() string {
+	return fmt.Sprintf("ORD%s%s", time.Now().Format("20060102150405"), uuid.New().String()[:8])
 }

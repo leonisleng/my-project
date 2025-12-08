@@ -31,9 +31,15 @@ func InitApp(cfg *config.Config) (*App, error) {
 		return nil, err
 	}
 	userRepository := repository.NewUserRepository(db)
-	cache := provider.NewUserCache()
-	userService := service.NewUserService(userRepository, cache, logger)
+	userService := service.NewUserService(userRepository, client, logger)
 	userHandler := handler.NewUserHandler(userService)
-	app := NewApp(cfg, logger, db, client, userHandler)
+	locker := provider.NewLocker(client)
+	idempotentHandler := provider.NewIdempotentHandler(client)
+	productService := service.NewProductService(db, client, locker, idempotentHandler, logger)
+	productHandler := handler.NewProductHandler(productService)
+	orderService := service.NewOrderService(db, client, locker, idempotentHandler, logger)
+	orderHandler := handler.NewOrderHandler(orderService)
+	limiter := provider.NewRateLimiter(client)
+	app := NewApp(cfg, logger, db, client, userHandler, productHandler, orderHandler, locker, idempotentHandler, limiter)
 	return app, nil
 }

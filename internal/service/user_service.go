@@ -2,9 +2,11 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
+	"github.com/go-redis/redis/v8"
 	"go.uber.org/zap"
 	"golang.org/x/crypto/bcrypt"
 
@@ -16,17 +18,24 @@ import (
 
 // UserService handles user business logic
 type UserService struct {
-	userRepo *repository.UserRepository
-	cache    *cache.Cache
-	logger   *zap.Logger
+	userRepo   *repository.UserRepository
+	smartCache *cache.SmartCache
+	logger     *zap.Logger
 }
 
 // NewUserService creates a new UserService
-func NewUserService(userRepo *repository.UserRepository, cache *cache.Cache, logger *zap.Logger) *UserService {
+func NewUserService(userRepo *repository.UserRepository, redisClient *redis.Client, logger *zap.Logger) *UserService {
+	// Configure smart cache with protection features
+	config := cache.DefaultSmartCacheConfig("user")
+	config.DefaultTTL = 10 * time.Minute
+	config.TTLJitter = 0.1 // 10% jitter to prevent avalanche
+	config.EnableNull = true
+	config.NullTTL = 1 * time.Minute
+
 	return &UserService{
-		userRepo: userRepo,
-		cache:    cache,
-		logger:   logger,
+		userRepo:   userRepo,
+		smartCache: cache.NewSmartCache(redisClient, config),
+		logger:     logger,
 	}
 }
 
@@ -65,8 +74,8 @@ type UserResponse struct {
 	CreatedAt string `json:"created_at"`
 }
 
-// toResponse converts a user model to response
-func toResponse(user *model.User) *UserResponse {
+// toUserResponse converts a user model to response
+func toUserResponse(user *model.User) *UserResponse {
 	return &UserResponse{
 		ID:        user.ID,
 		Username:  user.Username,
@@ -78,11 +87,11 @@ func toResponse(user *model.User) *UserResponse {
 	}
 }
 
-// toResponseList converts user models to response list
-func toResponseList(users []model.User) []*UserResponse {
+// toUserResponseList converts user models to response list
+func toUserResponseList(users []model.User) []*UserResponse {
 	result := make([]*UserResponse, len(users))
 	for i := range users {
-		result[i] = toResponse(&users[i])
+		result[i] = toUserResponse(&users[i])
 	}
 	return result
 }
@@ -129,29 +138,128 @@ func (s *UserService) Create(ctx context.Context, req *CreateUserRequest) (*User
 		return nil, apperrors.ErrDatabaseError
 	}
 
+	// Add to bloom filter (if enabled)
+	_ = s.smartCache.AddToBloom(ctx, []string{fmt.Sprintf("id:%d", user.ID)})
+
 	s.logger.Info("user created", zap.Uint("user_id", user.ID))
-	return toResponse(user), nil
+	return toUserResponse(user), nil
 }
 
-// GetByID retrieves a user by ID
+// GetByID retrieves a user by ID with SmartCache protection
+// - SingleFlight: prevents cache breakdown
+// - NullCache: prevents cache penetration
+// - TTL jitter: prevents cache avalanche
 func (s *UserService) GetByID(ctx context.Context, id uint) (*UserResponse, error) {
-	// Try to get from cache first
-	cacheKey := fmt.Sprintf("user:%d", id)
+	cacheKey := fmt.Sprintf("id:%d", id)
+
 	var user model.User
-	if err := s.cache.Get(ctx, cacheKey, &user); err == nil {
-		return toResponse(&user), nil
+	err := s.smartCache.GetOrLoad(ctx, cacheKey, &user, func() (any, error) {
+		// This loader is protected by SingleFlight
+		userPtr, err := s.userRepo.GetByID(ctx, id)
+		if err != nil {
+			return nil, nil // Return nil to mark as non-existent
+		}
+		return userPtr, nil
+	})
+
+	if err != nil {
+		if errors.Is(err, redis.Nil) {
+			return nil, apperrors.ErrNotFound
+		}
+		s.logger.Error("failed to get user", zap.Error(err))
+		return nil, apperrors.ErrDatabaseError
 	}
 
-	// Get from database
-	userPtr, err := s.userRepo.GetByID(ctx, id)
-	if err != nil {
+	if user.ID == 0 {
 		return nil, apperrors.ErrNotFound
 	}
 
-	// Cache the result
-	s.cache.Set(ctx, cacheKey, userPtr, 5*time.Minute)
+	return toUserResponse(&user), nil
+}
 
-	return toResponse(userPtr), nil
+// GetByIDs retrieves multiple users by IDs with batch caching
+func (s *UserService) GetByIDs(ctx context.Context, ids []uint) ([]*UserResponse, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+
+	// Prepare cache keys
+	keys := make([]string, len(ids))
+	keyToID := make(map[string]uint)
+	for i, id := range ids {
+		key := fmt.Sprintf("id:%d", id)
+		keys[i] = key
+		keyToID[key] = id
+	}
+
+	// Try to get from cache
+	cached := make(map[string]any)
+	_ = s.smartCache.MGet(ctx, keys, cached)
+
+	// Collect results and missing IDs
+	resultMap := make(map[uint]*model.User)
+	missingIDs := make([]uint, 0)
+
+	for key, id := range keyToID {
+		if val, ok := cached[key]; ok {
+			if user, ok := val.(map[string]any); ok {
+				// Reconstruct user from cached map
+				u := &model.User{}
+				if v, ok := user["id"].(float64); ok {
+					u.ID = uint(v)
+				}
+				if v, ok := user["username"].(string); ok {
+					u.Username = v
+				}
+				if v, ok := user["email"].(string); ok {
+					u.Email = v
+				}
+				if v, ok := user["nickname"].(string); ok {
+					u.Nickname = v
+				}
+				if v, ok := user["avatar"].(string); ok {
+					u.Avatar = v
+				}
+				if v, ok := user["status"].(float64); ok {
+					u.Status = int8(v)
+				}
+				resultMap[id] = u
+				continue
+			}
+		}
+		missingIDs = append(missingIDs, id)
+	}
+
+	// Load missing from database
+	if len(missingIDs) > 0 {
+		users, err := s.userRepo.GetAll(ctx, repository.WhereIn("id", missingIDs))
+		if err != nil {
+			s.logger.Error("failed to get users by ids", zap.Error(err))
+			return nil, apperrors.ErrDatabaseError
+		}
+
+		// Cache the loaded users
+		toCache := make(map[string]any)
+		for i := range users {
+			key := fmt.Sprintf("id:%d", users[i].ID)
+			toCache[key] = &users[i]
+			resultMap[users[i].ID] = &users[i]
+		}
+
+		if len(toCache) > 0 {
+			_ = s.smartCache.MSet(ctx, toCache)
+		}
+	}
+
+	// Build result in original order
+	results := make([]*UserResponse, 0, len(ids))
+	for _, id := range ids {
+		if user, ok := resultMap[id]; ok {
+			results = append(results, toUserResponse(user))
+		}
+	}
+
+	return results, nil
 }
 
 // Update updates a user
@@ -180,11 +288,11 @@ func (s *UserService) Update(ctx context.Context, id uint, req *UpdateUserReques
 	}
 
 	// Invalidate cache
-	cacheKey := fmt.Sprintf("user:%d", id)
-	s.cache.Delete(ctx, cacheKey)
+	cacheKey := fmt.Sprintf("id:%d", id)
+	_ = s.smartCache.Invalidate(ctx, cacheKey)
 
 	s.logger.Info("user updated", zap.Uint("user_id", user.ID))
-	return toResponse(user), nil
+	return toUserResponse(user), nil
 }
 
 // Delete deletes a user
@@ -205,8 +313,8 @@ func (s *UserService) Delete(ctx context.Context, id uint) error {
 	}
 
 	// Invalidate cache
-	cacheKey := fmt.Sprintf("user:%d", id)
-	s.cache.Delete(ctx, cacheKey)
+	cacheKey := fmt.Sprintf("id:%d", id)
+	_ = s.smartCache.Invalidate(ctx, cacheKey)
 
 	s.logger.Info("user deleted", zap.Uint("user_id", id))
 	return nil
@@ -252,7 +360,7 @@ func (s *UserService) List(ctx context.Context, req *ListUserRequest) (*reposito
 	}
 
 	return &repository.PageResult[*UserResponse]{
-		List:     toResponseList(result.List),
+		List:     toUserResponseList(result.List),
 		Total:    result.Total,
 		Page:     result.Page,
 		PageSize: result.PageSize,
@@ -274,5 +382,5 @@ func (s *UserService) GetAll(ctx context.Context, status *int8) ([]*UserResponse
 		return nil, apperrors.ErrDatabaseError
 	}
 
-	return toResponseList(users), nil
+	return toUserResponseList(users), nil
 }
