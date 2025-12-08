@@ -1,0 +1,175 @@
+package handler
+
+import (
+	"strconv"
+
+	"github.com/gin-gonic/gin"
+
+	"my-project/internal/service"
+	apperrors "my-project/pkg/errors"
+	"my-project/pkg/response"
+)
+
+// UserHandler handles user HTTP requests
+type UserHandler struct {
+	userService *service.UserService
+}
+
+// NewUserHandler creates a new UserHandler
+func NewUserHandler(userService *service.UserService) *UserHandler {
+	return &UserHandler{userService: userService}
+}
+
+// Create godoc
+// @Summary      Create a new user
+// @Description  Create a new user with username, email and password
+// @Tags         Users
+// @Accept       json
+// @Produce      json
+// @Param        request  body      service.CreateUserRequest  true  "Create user request"
+// @Success      200      {object}  response.Response{data=service.UserResponse}  "Success"
+// @Failure      400      {object}  response.Response  "Bad Request - Invalid parameters"
+// @Failure      500      {object}  response.Response  "Internal Server Error"
+// @Router       /api/v1/users [post]
+func (h *UserHandler) Create(c *gin.Context) {
+	var req service.CreateUserRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+
+	user, err := h.userService.Create(c.Request.Context(), &req)
+	if err != nil {
+		handleError(c, err)
+		return
+	}
+
+	response.Success(c, user)
+}
+
+// GetByID godoc
+// @Summary      Get user by ID
+// @Description  Get a single user by their ID
+// @Tags         Users
+// @Produce      json
+// @Param        id   path      int  true  "User ID"  minimum(1)
+// @Success      200  {object}  response.Response{data=service.UserResponse}  "Success"
+// @Failure      400  {object}  response.Response  "Bad Request - Invalid user ID"
+// @Failure      404  {object}  response.Response  "Not Found - User not found"
+// @Failure      500  {object}  response.Response  "Internal Server Error"
+// @Router       /api/v1/users/{id} [get]
+func (h *UserHandler) GetByID(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 32)
+	if err != nil {
+		response.BadRequest(c, "invalid user ID")
+		return
+	}
+
+	user, err := h.userService.GetByID(c.Request.Context(), uint(id))
+	if err != nil {
+		handleError(c, err)
+		return
+	}
+
+	response.Success(c, user)
+}
+
+// Update godoc
+// @Summary      Update user
+// @Description  Update an existing user's information
+// @Tags         Users
+// @Accept       json
+// @Produce      json
+// @Param        id       path      int                        true  "User ID"  minimum(1)
+// @Param        request  body      service.UpdateUserRequest  true  "Update user request"
+// @Success      200      {object}  response.Response{data=service.UserResponse}  "Success"
+// @Failure      400      {object}  response.Response  "Bad Request - Invalid parameters"
+// @Failure      404      {object}  response.Response  "Not Found - User not found"
+// @Failure      500      {object}  response.Response  "Internal Server Error"
+// @Router       /api/v1/users/{id} [put]
+func (h *UserHandler) Update(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 32)
+	if err != nil {
+		response.BadRequest(c, "invalid user ID")
+		return
+	}
+
+	var req service.UpdateUserRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+
+	user, err := h.userService.Update(c.Request.Context(), uint(id), &req)
+	if err != nil {
+		handleError(c, err)
+		return
+	}
+
+	response.Success(c, user)
+}
+
+// Delete godoc
+// @Summary      Delete user
+// @Description  Delete a user by ID (soft delete)
+// @Tags         Users
+// @Produce      json
+// @Param        id   path      int  true  "User ID"  minimum(1)
+// @Success      200  {object}  response.Response  "Success"
+// @Failure      400  {object}  response.Response  "Bad Request - Invalid user ID"
+// @Failure      404  {object}  response.Response  "Not Found - User not found"
+// @Failure      500  {object}  response.Response  "Internal Server Error"
+// @Router       /api/v1/users/{id} [delete]
+func (h *UserHandler) Delete(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 32)
+	if err != nil {
+		response.BadRequest(c, "invalid user ID")
+		return
+	}
+
+	if err := h.userService.Delete(c.Request.Context(), uint(id)); err != nil {
+		handleError(c, err)
+		return
+	}
+
+	response.Success(c, nil)
+}
+
+// List godoc
+// @Summary      List users
+// @Description  Get a paginated list of users
+// @Tags         Users
+// @Produce      json
+// @Param        page       query     int  false  "Page number"   default(1)   minimum(1)
+// @Param        page_size  query     int  false  "Page size"     default(10)  minimum(1)  maximum(100)
+// @Success      200        {object}  response.Response{data=response.PageData{list=[]service.UserResponse}}  "Success"
+// @Failure      500        {object}  response.Response  "Internal Server Error"
+// @Router       /api/v1/users [get]
+func (h *UserHandler) List(c *gin.Context) {
+	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
+	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "10"))
+
+	if page < 1 {
+		page = 1
+	}
+	if pageSize < 1 || pageSize > 100 {
+		pageSize = 10
+	}
+
+	users, total, err := h.userService.List(c.Request.Context(), page, pageSize)
+	if err != nil {
+		handleError(c, err)
+		return
+	}
+
+	response.Page(c, users, total, page, pageSize)
+}
+
+// handleError handles AppError and returns appropriate response
+func handleError(c *gin.Context, err error) {
+	if appErr, ok := err.(*apperrors.AppError); ok {
+		response.ErrorWithCode(c, appErr.HTTPCode, appErr.Code, appErr.Message)
+		return
+	}
+	response.InternalError(c, "internal server error")
+}

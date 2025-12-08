@@ -1,0 +1,48 @@
+app:
+  name: my-project
+  env: production
+  port: 8080
+  debug: false
+
+server:
+  read_timeout: 30s
+  write_timeout: 30s
+  max_header_bytes: 1048576
+
+database:
+  host: ${DB_HOST}
+  port: 3306
+  username: ${DB_USER}
+  password: ${DB_PASSWORD}
+  dbname: ${DB_NAME}
+  charset: utf8mb4
+  parse_time: true
+  loc: Local
+  max_idle_conns: 20
+  max_open_conns: 200
+  conn_max_lifetime: 3600s
+
+redis:
+  host: ${REDIS_HOST}
+  port: 6379
+  password: ${REDIS_PASSWORD}
+  db: 0
+  pool_size: 200
+  min_idle_conns: 20
+
+kafka:
+  brokers:
+    - ${KAFKA_BROKERS}
+  group_id: my-project-group
+  topics:
+    default: my-project-topic
+
+log:
+  level: info  # 生产环境用 info，只记录重要日志
+  format: json
+  output: stdout
+  file_path: ./logs/app.log
+  max_size: 100
+  max_backups: 3
+  max_age: 7
+  compress: true
