@@ -122,6 +122,26 @@ docker-down:
 docker-logs:
 	docker-compose logs -f
 
+# Run scripts in Docker container
+# Usage: make docker-scripts CMD='migrate up'
+docker-scripts:
+	@echo "Running scripts in Docker..."
+ifdef CMD
+	docker-compose run --rm server scripts $(CMD)
+else
+	@echo "Usage: make docker-scripts CMD='<command>'"
+	@echo "Example: make docker-scripts CMD='migrate up'"
+	@echo "         make docker-scripts CMD='seed all'"
+endif
+
+# Run migration in Docker
+docker-migrate:
+	docker-compose run --rm server scripts migrate up
+
+# Run seed in Docker
+docker-seed:
+	docker-compose run --rm server scripts seed all
+
 # Generate swagger docs (requires swag: go install github.com/swaggo/swag/cmd/swag@latest)
 swagger:
 	@echo "Generating swagger docs..."
@@ -197,6 +217,9 @@ help:
 	@echo "  docker-up      - Start services with docker-compose"
 	@echo "  docker-down    - Stop services"
 	@echo "  docker-logs    - View service logs"
+	@echo "  docker-scripts - Run scripts in Docker (use CMD='...')"
+	@echo "  docker-migrate - Run database migration in Docker"
+	@echo "  docker-seed    - Run data seed in Docker"
 	@echo ""
 	@echo "Code Generation:"
 	@echo "  swagger        - Generate swagger documentation"

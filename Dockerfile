@@ -21,8 +21,10 @@ RUN go mod download
 # Copy source code
 COPY . .
 
-# Build the application
-RUN go build -ldflags="-s -w" -o /app/server ./cmd/server
+# Build all binaries
+RUN go build -ldflags="-s -w" -o /app/bin/server ./cmd/server && \
+    go build -ldflags="-s -w" -o /app/bin/rpc ./cmd/rpc && \
+    go build -ldflags="-s -w" -o /app/bin/scripts ./cmd/scripts
 
 # Runtime stage
 FROM alpine:3.18
@@ -39,11 +41,15 @@ RUN adduser -D -g '' appuser
 # Set working directory
 WORKDIR /app
 
-# Copy binary from builder
-COPY --from=builder /app/server .
+# Copy all binaries from builder
+COPY --from=builder /app/bin/ ./bin/
 
 # Copy config files
 COPY configs/ ./configs/
+
+# Copy entrypoint script
+COPY docker-entrypoint.sh ./
+RUN chmod +x docker-entrypoint.sh
 
 # Create logs directory
 RUN mkdir -p logs && chown -R appuser:appuser /app
@@ -51,13 +57,15 @@ RUN mkdir -p logs && chown -R appuser:appuser /app
 # Switch to non-root user
 USER appuser
 
-# Expose port
-EXPOSE 8080
+# Expose ports (HTTP and RPC)
+EXPOSE 8080 9080
 
-# Health check
+# Health check (only for server mode)
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
     CMD wget --no-verbose --tries=1 --spider http://localhost:8080/health || exit 1
 
-# Run the application
-ENTRYPOINT ["./server"]
-CMD ["-config", "configs/config.yaml"]
+# Use entrypoint script
+ENTRYPOINT ["./docker-entrypoint.sh"]
+
+# Default: run HTTP server
+CMD ["server"]
