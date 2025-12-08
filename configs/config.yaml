@@ -46,3 +46,7 @@ log:
   max_backups: 3
   max_age: 7  # days
   compress: true
+
+jwt:
+  secret: "my-project-jwt-secret-key-change-in-production"  # 生产环境请更换为强密钥
+  expiry: 24h  # Token过期时间

@@ -266,3 +266,95 @@ func (h *ProductHandler) RestoreStock(c *gin.Context) {
 
 	response.Success(c, gin.H{"message": "stock restored successfully"})
 }
+
+// Search godoc
+// @Summary      条件搜索产品
+// @Description  根据多个条件组合查询产品列表（不分页）
+// @Tags         Products
+// @Produce      json
+// @Param        name        query     string  false  "模糊匹配名称"
+// @Param        status      query     int     false  "状态筛选 (0=下架, 1=上架)"
+// @Param        min_price   query     number  false  "最低价格"
+// @Param        max_price   query     number  false  "最高价格"
+// @Param        min_stock   query     int     false  "最低库存"
+// @Param        max_stock   query     int     false  "最高库存"
+// @Param        has_stock   query     bool    false  "是否有库存"
+// @Param        start_time  query     string  false  "创建时间起始 (格式: 2006-01-02)"
+// @Param        end_time    query     string  false  "创建时间截止 (格式: 2006-01-02)"
+// @Success      200         {object}  response.Response{data=[]service.ProductResponse}  "Success"
+// @Failure      500         {object}  response.Response  "Internal Server Error"
+// @Router       /api/v1/products/search [get]
+func (h *ProductHandler) Search(c *gin.Context) {
+	var req service.SearchProductRequest
+
+	req.Name = c.Query("name")
+	req.StartTime = c.Query("start_time")
+	req.EndTime = c.Query("end_time")
+
+	if statusStr := c.Query("status"); statusStr != "" {
+		status, err := strconv.ParseInt(statusStr, 10, 8)
+		if err == nil {
+			s := int8(status)
+			req.Status = &s
+		}
+	}
+
+	if minPriceStr := c.Query("min_price"); minPriceStr != "" {
+		minPrice, err := strconv.ParseFloat(minPriceStr, 64)
+		if err == nil {
+			req.MinPrice = &minPrice
+		}
+	}
+
+	if maxPriceStr := c.Query("max_price"); maxPriceStr != "" {
+		maxPrice, err := strconv.ParseFloat(maxPriceStr, 64)
+		if err == nil {
+			req.MaxPrice = &maxPrice
+		}
+	}
+
+	if minStockStr := c.Query("min_stock"); minStockStr != "" {
+		minStock, err := strconv.Atoi(minStockStr)
+		if err == nil {
+			req.MinStock = &minStock
+		}
+	}
+
+	if maxStockStr := c.Query("max_stock"); maxStockStr != "" {
+		maxStock, err := strconv.Atoi(maxStockStr)
+		if err == nil {
+			req.MaxStock = &maxStock
+		}
+	}
+
+	if hasStockStr := c.Query("has_stock"); hasStockStr != "" {
+		hasStock := hasStockStr == "true"
+		req.HasStock = &hasStock
+	}
+
+	result, err := h.productService.Search(c.Request.Context(), &req)
+	if err != nil {
+		handleError(c, err)
+		return
+	}
+
+	response.Success(c, result)
+}
+
+// GetAllActive godoc
+// @Summary      获取所有上架产品
+// @Description  获取所有状态为上架的产品列表
+// @Tags         Products
+// @Produce      json
+// @Success      200  {object}  response.Response{data=[]service.ProductResponse}  "Success"
+// @Failure      500  {object}  response.Response  "Internal Server Error"
+// @Router       /api/v1/products/active [get]
+func (h *ProductHandler) GetAllActive(c *gin.Context) {
+	result, err := h.productService.GetAllActive(c.Request.Context())
+	if err != nil {
+		handleError(c, err)
+		return
+	}
+
+	response.Success(c, result)
+}

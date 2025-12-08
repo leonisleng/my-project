@@ -219,3 +219,108 @@ func (s *ArticleService) GetByTag(ctx context.Context, tagID uint, page, pageSiz
 		PageSize: result.PageSize,
 	}, nil
 }
+
+// ===== 条件查询 =====
+
+// SearchArticleRequest 文章条件查询请求
+type SearchArticleRequest struct {
+	Title      string `form:"title" json:"title"`             // 模糊匹配标题
+	AuthorID   *uint  `form:"author_id" json:"author_id"`     // 作者ID
+	CategoryID *uint  `form:"category_id" json:"category_id"` // 分类ID
+	Status     *int8  `form:"status" json:"status"`           // 状态筛选 (0:草稿 1:已发布 2:已归档)
+	MinViews   *int   `form:"min_views" json:"min_views"`     // 最低阅读数
+	MinLikes   *int   `form:"min_likes" json:"min_likes"`     // 最低点赞数
+	StartTime  string `form:"start_time" json:"start_time"`   // 创建时间起始
+	EndTime    string `form:"end_time" json:"end_time"`       // 创建时间截止
+}
+
+// Search 按条件查询所有文章（不分页）
+func (s *ArticleService) Search(ctx context.Context, req *SearchArticleRequest) ([]*ArticleResponse, error) {
+	var opts []repository.QueryOption
+
+	// 模糊匹配标题
+	if req.Title != "" {
+		opts = append(opts, repository.WhereLike("title", req.Title))
+	}
+
+	// 作者ID筛选
+	if req.AuthorID != nil {
+		opts = append(opts, repository.WhereEqual("author_id", *req.AuthorID))
+	}
+
+	// 分类ID筛选
+	if req.CategoryID != nil {
+		opts = append(opts, repository.WhereEqual("category_id", *req.CategoryID))
+	}
+
+	// 状态筛选
+	if req.Status != nil {
+		opts = append(opts, repository.WhereEqual("status", *req.Status))
+	}
+
+	// 阅读数筛选
+	if req.MinViews != nil {
+		opts = append(opts, repository.Where("view_count >= ?", *req.MinViews))
+	}
+
+	// 点赞数筛选
+	if req.MinLikes != nil {
+		opts = append(opts, repository.Where("like_count >= ?", *req.MinLikes))
+	}
+
+	// 时间范围
+	if req.StartTime != "" {
+		opts = append(opts, repository.Where("created_at >= ?", req.StartTime+" 00:00:00"))
+	}
+	if req.EndTime != "" {
+		opts = append(opts, repository.Where("created_at <= ?", req.EndTime+" 23:59:59"))
+	}
+
+	// 预加载关联
+	opts = append(opts, repository.Preload("Author"))
+	opts = append(opts, repository.Preload("Category"))
+	opts = append(opts, repository.Preload("Tags"))
+	opts = append(opts, repository.OrderBy("created_at", true))
+
+	articles, err := s.articleRepo.GetAll(ctx, opts...)
+	if err != nil {
+		s.logger.Error("failed to search articles", zap.Error(err))
+		return nil, apperrors.ErrDatabaseError
+	}
+
+	return toArticleListResponse(articles), nil
+}
+
+// GetPublishedArticles 获取所有已发布文章
+func (s *ArticleService) GetPublishedArticles(ctx context.Context) ([]*ArticleResponse, error) {
+	articles, err := s.articleRepo.GetAll(ctx,
+		repository.WhereEqual("status", 1), // 已发布
+		repository.Preload("Author"),
+		repository.Preload("Category"),
+		repository.Preload("Tags"),
+		repository.OrderBy("created_at", true),
+	)
+	if err != nil {
+		s.logger.Error("failed to get published articles", zap.Error(err))
+		return nil, apperrors.ErrDatabaseError
+	}
+
+	return toArticleListResponse(articles), nil
+}
+
+// GetAuthorArticles 获取指定作者的所有文章
+func (s *ArticleService) GetAuthorArticles(ctx context.Context, authorID uint) ([]*ArticleResponse, error) {
+	articles, err := s.articleRepo.GetAll(ctx,
+		repository.WhereEqual("author_id", authorID),
+		repository.Preload("Author"),
+		repository.Preload("Category"),
+		repository.Preload("Tags"),
+		repository.OrderBy("created_at", true),
+	)
+	if err != nil {
+		s.logger.Error("failed to get author articles", zap.Error(err))
+		return nil, apperrors.ErrDatabaseError
+	}
+
+	return toArticleListResponse(articles), nil
+}

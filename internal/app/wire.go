@@ -18,6 +18,7 @@ func InitApp(cfg *config.Config) (*App, error) {
 		provider.UserSet,
 		provider.ProductSet,
 		provider.OrderSet,
+		provider.AuthSet,
 		NewApp,
 	)
 	return nil, nil

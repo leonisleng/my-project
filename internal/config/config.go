@@ -14,6 +14,12 @@ type Config struct {
 	Redis    RedisConfig    `mapstructure:"redis"`
 	Kafka    KafkaConfig    `mapstructure:"kafka"`
 	Log      LogConfig      `mapstructure:"log"`
+	JWT      JWTConfig      `mapstructure:"jwt"`
+}
+
+type JWTConfig struct {
+	Secret string        `mapstructure:"secret"`
+	Expiry time.Duration `mapstructure:"expiry"` // Token过期时间
 }
 
 type AppConfig struct {
@@ -136,6 +142,10 @@ func bindEnvVariables() {
 	// Log
 	viper.BindEnv("log.level", "LOG_LEVEL")
 	viper.BindEnv("log.format", "LOG_FORMAT")
+
+	// JWT
+	viper.BindEnv("jwt.secret", "JWT_SECRET")
+	viper.BindEnv("jwt.expiry", "JWT_EXPIRY")
 }
 
 // Validate validates required configuration
@@ -166,6 +176,14 @@ func (c *Config) Validate() error {
 	// Log
 	if c.Log.Level == "" {
 		missing = append(missing, "log.level (or LOG_LEVEL)")
+	}
+
+	// JWT - 设置默认值
+	if c.JWT.Secret == "" {
+		c.JWT.Secret = "my-project-jwt-secret-key-change-in-production"
+	}
+	if c.JWT.Expiry == 0 {
+		c.JWT.Expiry = 24 * time.Hour // 默认24小时
 	}
 
 	if len(missing) > 0 {

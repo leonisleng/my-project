@@ -40,6 +40,11 @@ func InitApp(cfg *config.Config) (*App, error) {
 	orderService := service.NewOrderService(db, client, locker, idempotentHandler, logger)
 	orderHandler := handler.NewOrderHandler(orderService)
 	limiter := provider.NewRateLimiter(client)
-	app := NewApp(cfg, logger, db, client, userHandler, productHandler, orderHandler, locker, idempotentHandler, limiter)
+
+	// Auth service and handler
+	authService := provider.NewAuthService(cfg, userService, logger)
+	authHandler := handler.NewAuthHandler(authService, userService)
+
+	app := NewApp(cfg, logger, db, client, authService, authHandler, userHandler, productHandler, orderHandler, locker, idempotentHandler, limiter)
 	return app, nil
 }

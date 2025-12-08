@@ -1,8 +1,12 @@
 package provider
 
 import (
-	"github.com/google/wire"
+	"time"
 
+	"github.com/google/wire"
+	"go.uber.org/zap"
+
+	"my-project/internal/config"
 	"my-project/internal/handler"
 	"my-project/internal/repository"
 	"my-project/internal/service"
@@ -40,3 +44,19 @@ var OrderSet = wire.NewSet(
 	service.NewOrderService,
 	handler.NewOrderHandler,
 )
+
+// AuthSet provides authentication module dependencies
+var AuthSet = wire.NewSet(
+	NewAuthService,
+	handler.NewAuthHandler,
+)
+
+// NewAuthService creates a new AuthService with config
+func NewAuthService(cfg *config.Config, userService *service.UserService, logger *zap.Logger) *service.AuthService {
+	jwtSecret := cfg.JWT.Secret
+	jwtExpiry := cfg.JWT.Expiry
+	if jwtExpiry == 0 {
+		jwtExpiry = 24 * time.Hour
+	}
+	return service.NewAuthService(userService, jwtSecret, jwtExpiry, logger)
+}

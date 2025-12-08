@@ -384,3 +384,157 @@ func (s *UserService) GetAll(ctx context.Context, status *int8) ([]*UserResponse
 
 	return toUserResponseList(users), nil
 }
+
+// ===== 条件查询请求 =====
+
+// SearchUserRequest 用户条件查询请求
+type SearchUserRequest struct {
+	Username  string `form:"username" json:"username"`     // 精确匹配用户名
+	Email     string `form:"email" json:"email"`           // 精确匹配邮箱
+	Nickname  string `form:"nickname" json:"nickname"`     // 模糊匹配昵称
+	Status    *int8  `form:"status" json:"status"`         // 状态筛选
+	StartTime string `form:"start_time" json:"start_time"` // 创建时间起始 (格式: 2006-01-02)
+	EndTime   string `form:"end_time" json:"end_time"`     // 创建时间截止 (格式: 2006-01-02)
+}
+
+// Search 按条件查询所有用户（不分页）
+func (s *UserService) Search(ctx context.Context, req *SearchUserRequest) ([]*UserResponse, error) {
+	var opts []repository.QueryOption
+
+	// 精确匹配用户名
+	if req.Username != "" {
+		opts = append(opts, repository.WhereEqual("username", req.Username))
+	}
+
+	// 精确匹配邮箱
+	if req.Email != "" {
+		opts = append(opts, repository.WhereEqual("email", req.Email))
+	}
+
+	// 模糊匹配昵称
+	if req.Nickname != "" {
+		opts = append(opts, repository.WhereLike("nickname", req.Nickname))
+	}
+
+	// 状态筛选
+	if req.Status != nil {
+		opts = append(opts, repository.WhereEqual("status", *req.Status))
+	}
+
+	// 时间范围筛选
+	if req.StartTime != "" {
+		opts = append(opts, repository.Where("created_at >= ?", req.StartTime+" 00:00:00"))
+	}
+	if req.EndTime != "" {
+		opts = append(opts, repository.Where("created_at <= ?", req.EndTime+" 23:59:59"))
+	}
+
+	opts = append(opts, repository.OrderBy("created_at", true))
+
+	users, err := s.userRepo.GetAll(ctx, opts...)
+	if err != nil {
+		s.logger.Error("failed to search users", zap.Error(err))
+		return nil, apperrors.ErrDatabaseError
+	}
+
+	return toUserResponseList(users), nil
+}
+
+// ===== 用户认证相关 =====
+
+// RegisterRequest 用户注册请求
+type RegisterRequest struct {
+	Username string `json:"username" binding:"required,min=3,max=50"`
+	Email    string `json:"email" binding:"required,email"`
+	Password string `json:"password" binding:"required,min=6"`
+	Nickname string `json:"nickname"`
+}
+
+// LoginRequest 用户登录请求
+type LoginRequest struct {
+	Username string `json:"username" binding:"required"`
+	Password string `json:"password" binding:"required"`
+}
+
+// LoginResponse 登录响应
+type LoginResponse struct {
+	Token     string        `json:"token"`
+	ExpiresAt int64         `json:"expires_at"`
+	User      *UserResponse `json:"user"`
+}
+
+// Register 用户注册
+func (s *UserService) Register(ctx context.Context, req *RegisterRequest) (*UserResponse, error) {
+	// 检查用户名是否存在
+	exists, err := s.userRepo.ExistsByUsername(ctx, req.Username)
+	if err != nil {
+		s.logger.Error("failed to check username existence", zap.Error(err))
+		return nil, apperrors.ErrDatabaseError
+	}
+	if exists {
+		return nil, apperrors.NewWithHTTP(apperrors.CodeInvalidParam, 400, "username already exists")
+	}
+
+	// 检查邮箱是否存在
+	exists, err = s.userRepo.ExistsByEmail(ctx, req.Email)
+	if err != nil {
+		s.logger.Error("failed to check email existence", zap.Error(err))
+		return nil, apperrors.ErrDatabaseError
+	}
+	if exists {
+		return nil, apperrors.NewWithHTTP(apperrors.CodeInvalidParam, 400, "email already exists")
+	}
+
+	// 密码加密
+	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+	if err != nil {
+		s.logger.Error("failed to hash password", zap.Error(err))
+		return nil, apperrors.ErrInternalError
+	}
+
+	user := &model.User{
+		Username: req.Username,
+		Email:    req.Email,
+		Password: string(hashedPassword),
+		Nickname: req.Nickname,
+		Status:   1,
+	}
+
+	if err := s.userRepo.Create(ctx, user); err != nil {
+		s.logger.Error("failed to create user", zap.Error(err))
+		return nil, apperrors.ErrDatabaseError
+	}
+
+	// 添加到布隆过滤器
+	_ = s.smartCache.AddToBloom(ctx, []string{fmt.Sprintf("id:%d", user.ID)})
+
+	s.logger.Info("user registered", zap.Uint("user_id", user.ID), zap.String("username", user.Username))
+	return toUserResponse(user), nil
+}
+
+// ValidatePassword 验证用户密码
+func (s *UserService) ValidatePassword(ctx context.Context, username, password string) (*model.User, error) {
+	user, err := s.userRepo.GetByUsername(ctx, username)
+	if err != nil {
+		return nil, apperrors.NewWithHTTP(apperrors.CodeUnauthorized, 401, "invalid username or password")
+	}
+
+	if user.Status != 1 {
+		return nil, apperrors.NewWithHTTP(apperrors.CodeForbidden, 403, "user is disabled")
+	}
+
+	if err := bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(password)); err != nil {
+		return nil, apperrors.NewWithHTTP(apperrors.CodeUnauthorized, 401, "invalid username or password")
+	}
+
+	return user, nil
+}
+
+// GetByUsername 根据用户名获取用户
+func (s *UserService) GetByUsername(ctx context.Context, username string) (*UserResponse, error) {
+	user, err := s.userRepo.GetByUsername(ctx, username)
+	if err != nil {
+		return nil, apperrors.ErrNotFound
+	}
+	return toUserResponse(user), nil
+}

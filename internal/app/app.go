@@ -11,6 +11,7 @@ import (
 	"my-project/internal/lock"
 	"my-project/internal/ratelimit"
 	"my-project/internal/router"
+	"my-project/internal/service"
 )
 
 // App contains all application dependencies
@@ -21,7 +22,11 @@ type App struct {
 	Redis  *redis.Client
 	Router *router.Router
 
+	// Services
+	AuthService *service.AuthService
+
 	// Handlers
+	AuthHandler    *handler.AuthHandler
 	UserHandler    *handler.UserHandler
 	ProductHandler *handler.ProductHandler
 	OrderHandler   *handler.OrderHandler
@@ -38,6 +43,8 @@ func NewApp(
 	logger *zap.Logger,
 	db *gorm.DB,
 	redisClient *redis.Client,
+	authService *service.AuthService,
+	authHandler *handler.AuthHandler,
 	userHandler *handler.UserHandler,
 	productHandler *handler.ProductHandler,
 	orderHandler *handler.OrderHandler,
@@ -45,9 +52,9 @@ func NewApp(
 	idempotentHandler *idempotent.Handler,
 	rateLimiter *ratelimit.Limiter,
 ) *App {
-	// Create router
-	r := router.NewRouter(logger, cfg.App.Debug)
-	r.Setup(userHandler, productHandler, orderHandler, rateLimiter)
+	// Create router with JWT secret
+	r := router.NewRouter(logger, cfg.App.Debug, cfg.JWT.Secret)
+	r.Setup(authHandler, userHandler, productHandler, orderHandler, rateLimiter)
 
 	return &App{
 		Config:         cfg,
@@ -55,6 +62,8 @@ func NewApp(
 		DB:             db,
 		Redis:          redisClient,
 		Router:         r,
+		AuthService:    authService,
+		AuthHandler:    authHandler,
 		UserHandler:    userHandler,
 		ProductHandler: productHandler,
 		OrderHandler:   orderHandler,

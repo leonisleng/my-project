@@ -16,12 +16,13 @@ import (
 
 // Router wraps gin.Engine
 type Router struct {
-	engine *gin.Engine
-	logger *zap.Logger
+	engine    *gin.Engine
+	logger    *zap.Logger
+	jwtSecret string
 }
 
 // NewRouter creates a new Router
-func NewRouter(logger *zap.Logger, debug bool) *Router {
+func NewRouter(logger *zap.Logger, debug bool, jwtSecret string) *Router {
 	if !debug {
 		gin.SetMode(gin.ReleaseMode)
 	}
@@ -29,28 +30,30 @@ func NewRouter(logger *zap.Logger, debug bool) *Router {
 	engine := gin.New()
 
 	return &Router{
-		engine: engine,
-		logger: logger,
+		engine:    engine,
+		logger:    logger,
+		jwtSecret: jwtSecret,
 	}
 }
 
 // Setup sets up all routes and middleware
 func (r *Router) Setup(
+	authHandler *handler.AuthHandler,
 	userHandler *handler.UserHandler,
 	productHandler *handler.ProductHandler,
 	orderHandler *handler.OrderHandler,
 	rateLimiter *ratelimit.Limiter,
 ) {
-	// Global middleware
+	// 全局中间件
 	r.engine.Use(middleware.RequestID())
 	r.engine.Use(middleware.Logger(r.logger))
 	r.engine.Use(middleware.Recovery(r.logger))
 	r.engine.Use(middleware.CORS())
 
-	// Swagger documentation
+	// Swagger文档
 	r.engine.GET("/swagger/*any", ginSwagger.WrapHandler(swaggerFiles.Handler))
 
-	// Health check
+	// 健康检查
 	r.engine.GET("/health", func(c *gin.Context) {
 		response.Success(c, gin.H{"status": "ok"})
 	})
@@ -58,42 +61,102 @@ func (r *Router) Setup(
 	// API v1
 	v1 := r.engine.Group("/api/v1")
 
-	// Apply global rate limiting (100 requests per minute per IP)
+	// 全局限流 (每分钟100请求/IP)
 	v1.Use(rateLimiter.Middleware())
 
-	// User routes
-	r.setupUserRoutes(v1, userHandler)
+	// 认证路由 (无需登录)
+	r.setupAuthRoutes(v1, authHandler)
 
-	// Product routes
-	r.setupProductRoutes(v1, productHandler, rateLimiter)
+	// 公开路由 (无需登录)
+	r.setupPublicRoutes(v1, userHandler, productHandler, orderHandler)
 
-	// Order routes
-	r.setupOrderRoutes(v1, orderHandler, rateLimiter)
+	// 需要认证的路由
+	protected := v1.Group("")
+	protected.Use(middleware.JWTAuth(r.jwtSecret))
+	r.setupProtectedRoutes(protected, userHandler, productHandler, orderHandler, rateLimiter)
 }
 
-// setupUserRoutes sets up user-related routes
+// setupAuthRoutes 设置认证相关路由
+func (r *Router) setupAuthRoutes(rg *gin.RouterGroup, h *handler.AuthHandler) {
+	auth := rg.Group("/auth")
+	{
+		// 公开接口
+		auth.POST("/register", h.Register)
+		auth.POST("/login", h.Login)
+
+		// 需要认证的接口
+		authProtected := auth.Group("")
+		authProtected.Use(middleware.JWTAuth(r.jwtSecret))
+		{
+			authProtected.POST("/refresh", h.RefreshToken)
+			authProtected.GET("/profile", h.GetProfile)
+			authProtected.PUT("/profile", h.UpdateProfile)
+			authProtected.PUT("/password", h.ChangePassword)
+		}
+	}
+}
+
+// setupPublicRoutes 设置公开路由（无需认证）
+func (r *Router) setupPublicRoutes(
+	rg *gin.RouterGroup,
+	userHandler *handler.UserHandler,
+	productHandler *handler.ProductHandler,
+	orderHandler *handler.OrderHandler,
+) {
+	// 产品公开接口（只读）
+	products := rg.Group("/products")
+	{
+		products.GET("", productHandler.List)
+		products.GET("/:id", productHandler.GetByID)
+		products.GET("/search", productHandler.Search)       // 条件查询
+		products.GET("/active", productHandler.GetAllActive) // 获取所有上架产品
+	}
+}
+
+// setupProtectedRoutes 设置需要认证的路由
+func (r *Router) setupProtectedRoutes(
+	rg *gin.RouterGroup,
+	userHandler *handler.UserHandler,
+	productHandler *handler.ProductHandler,
+	orderHandler *handler.OrderHandler,
+	rateLimiter *ratelimit.Limiter,
+) {
+	// 用户管理（需要管理员权限）
+	r.setupUserRoutes(rg, userHandler)
+
+	// 产品管理（需要管理员权限）
+	r.setupProductAdminRoutes(rg, productHandler, rateLimiter)
+
+	// 订单管理
+	r.setupOrderRoutes(rg, orderHandler, rateLimiter)
+}
+
+// setupUserRoutes 设置用户相关路由（管理员）
 func (r *Router) setupUserRoutes(rg *gin.RouterGroup, h *handler.UserHandler) {
 	users := rg.Group("/users")
+	// 可以添加管理员权限中间件
+	// users.Use(middleware.AdminOnly())
 	{
 		users.POST("", h.Create)
 		users.GET("", h.List)
+		users.GET("/search", h.Search) // 条件查询
 		users.GET("/:id", h.GetByID)
 		users.PUT("/:id", h.Update)
 		users.DELETE("/:id", h.Delete)
 	}
 }
 
-// setupProductRoutes sets up product-related routes
-func (r *Router) setupProductRoutes(rg *gin.RouterGroup, h *handler.ProductHandler, rateLimiter *ratelimit.Limiter) {
+// setupProductAdminRoutes 设置产品管理路由（管理员）
+func (r *Router) setupProductAdminRoutes(rg *gin.RouterGroup, h *handler.ProductHandler, rateLimiter *ratelimit.Limiter) {
 	products := rg.Group("/products")
+	// 可以添加管理员权限中间件
+	// products.Use(middleware.AdminOnly())
 	{
 		products.POST("", h.Create)
-		products.GET("", h.List)
-		products.GET("/:id", h.GetByID)
 		products.PUT("/:id", h.Update)
 		products.DELETE("/:id", h.Delete)
 
-		// Stock operations with stricter rate limiting (10 requests per minute per IP)
+		// 库存操作（严格限流：每分钟10次/IP）
 		stockGroup := products.Group("/:id/stock")
 		stockGroup.Use(ratelimit.IPRateLimiter(rateLimiter.Client(), 10, time.Minute))
 		{
@@ -103,18 +166,20 @@ func (r *Router) setupProductRoutes(rg *gin.RouterGroup, h *handler.ProductHandl
 	}
 }
 
-// setupOrderRoutes sets up order-related routes
+// setupOrderRoutes 设置订单相关路由
 func (r *Router) setupOrderRoutes(rg *gin.RouterGroup, h *handler.OrderHandler, rateLimiter *ratelimit.Limiter) {
 	orders := rg.Group("/orders")
 	{
-		// Create order with stricter rate limiting (5 requests per minute per IP)
+		// 创建订单（严格限流：每分钟5次/IP）
 		orders.POST("", ratelimit.IPRateLimiter(rateLimiter.Client(), 5, time.Minute), h.Create)
 
 		orders.GET("", h.List)
+		orders.GET("/search", h.Search)  // 条件查询
+		orders.GET("/my", h.GetMyOrders) // 获取当前用户订单
 		orders.GET("/:id", h.GetByID)
 		orders.GET("/no/:order_no", h.GetByOrderNo)
 
-		// Pay with stricter rate limiting
+		// 支付（严格限流）
 		orders.POST("/:id/pay", ratelimit.IPRateLimiter(rateLimiter.Client(), 5, time.Minute), h.Pay)
 		orders.POST("/:id/cancel", h.Cancel)
 	}

@@ -552,3 +552,110 @@ func (s *OrderService) List(ctx context.Context, req *ListOrderRequest) (*reposi
 func generateOrderNo() string {
 	return fmt.Sprintf("ORD%s%s", time.Now().Format("20060102150405"), uuid.New().String()[:8])
 }
+
+// ===== 条件查询 =====
+
+// SearchOrderRequest 订单条件查询请求
+type SearchOrderRequest struct {
+	OrderNo      string   `form:"order_no" json:"order_no"`             // 精确匹配订单号
+	UserID       *uint    `form:"user_id" json:"user_id"`               // 用户ID
+	Status       *int8    `form:"status" json:"status"`                 // 状态筛选
+	MinTotal     *float64 `form:"min_total" json:"min_total"`           // 最低金额
+	MaxTotal     *float64 `form:"max_total" json:"max_total"`           // 最高金额
+	IsPaid       *bool    `form:"is_paid" json:"is_paid"`               // 是否已支付
+	StartTime    string   `form:"start_time" json:"start_time"`         // 创建时间起始
+	EndTime      string   `form:"end_time" json:"end_time"`             // 创建时间截止
+	PayStartTime string   `form:"pay_start_time" json:"pay_start_time"` // 支付时间起始
+	PayEndTime   string   `form:"pay_end_time" json:"pay_end_time"`     // 支付时间截止
+}
+
+// Search 按条件查询所有订单（不分页）
+func (s *OrderService) Search(ctx context.Context, req *SearchOrderRequest) ([]*OrderResponse, error) {
+	var opts []repository.QueryOption
+
+	// 精确匹配订单号
+	if req.OrderNo != "" {
+		opts = append(opts, repository.WhereEqual("order_no", req.OrderNo))
+	}
+
+	// 用户ID筛选
+	if req.UserID != nil {
+		opts = append(opts, repository.WhereEqual("user_id", *req.UserID))
+	}
+
+	// 状态筛选
+	if req.Status != nil {
+		opts = append(opts, repository.WhereEqual("status", *req.Status))
+	}
+
+	// 金额范围
+	if req.MinTotal != nil {
+		opts = append(opts, repository.Where("total >= ?", *req.MinTotal))
+	}
+	if req.MaxTotal != nil {
+		opts = append(opts, repository.Where("total <= ?", *req.MaxTotal))
+	}
+
+	// 是否已支付
+	if req.IsPaid != nil {
+		if *req.IsPaid {
+			opts = append(opts, repository.WhereNotNull("pay_time"))
+		} else {
+			opts = append(opts, repository.WhereNull("pay_time"))
+		}
+	}
+
+	// 创建时间范围
+	if req.StartTime != "" {
+		opts = append(opts, repository.Where("created_at >= ?", req.StartTime+" 00:00:00"))
+	}
+	if req.EndTime != "" {
+		opts = append(opts, repository.Where("created_at <= ?", req.EndTime+" 23:59:59"))
+	}
+
+	// 支付时间范围
+	if req.PayStartTime != "" {
+		opts = append(opts, repository.Where("pay_time >= ?", req.PayStartTime+" 00:00:00"))
+	}
+	if req.PayEndTime != "" {
+		opts = append(opts, repository.Where("pay_time <= ?", req.PayEndTime+" 23:59:59"))
+	}
+
+	opts = append(opts, repository.OrderBy("created_at", true))
+
+	orders, err := s.orderRepo.GetAll(ctx, opts...)
+	if err != nil {
+		s.logger.Error("failed to search orders", zap.Error(err))
+		return nil, apperrors.ErrDatabaseError
+	}
+
+	return toOrderResponseList(orders), nil
+}
+
+// GetUserOrders 获取用户所有订单
+func (s *OrderService) GetUserOrders(ctx context.Context, userID uint) ([]*OrderResponse, error) {
+	orders, err := s.orderRepo.GetAll(ctx,
+		repository.WhereEqual("user_id", userID),
+		repository.OrderBy("created_at", true),
+	)
+	if err != nil {
+		s.logger.Error("failed to get user orders", zap.Error(err))
+		return nil, apperrors.ErrDatabaseError
+	}
+
+	return toOrderResponseList(orders), nil
+}
+
+// GetPendingOrders 获取所有待支付订单
+func (s *OrderService) GetPendingOrders(ctx context.Context) ([]*OrderResponse, error) {
+	orders, err := s.orderRepo.GetAll(ctx,
+		repository.WhereEqual("status", 0), // pending
+		repository.OrderBy("created_at", true),
+	)
+	if err != nil {
+		s.logger.Error("failed to get pending orders", zap.Error(err))
+		return nil, apperrors.ErrDatabaseError
+	}
+
+	return toOrderResponseList(orders), nil
+}

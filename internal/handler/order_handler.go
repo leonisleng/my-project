@@ -224,3 +224,100 @@ func (h *OrderHandler) List(c *gin.Context) {
 
 	response.Page(c, result.List, result.Total, result.Page, result.PageSize)
 }
+
+// Search godoc
+// @Summary      条件搜索订单
+// @Description  根据多个条件组合查询订单列表（不分页）
+// @Tags         Orders
+// @Produce      json
+// @Param        order_no       query     string  false  "精确匹配订单号"
+// @Param        user_id        query     int     false  "用户ID"
+// @Param        status         query     int     false  "状态筛选 (0=pending, 1=paid, 2=shipped, 3=completed, -1=cancelled)"
+// @Param        min_total      query     number  false  "最低金额"
+// @Param        max_total      query     number  false  "最高金额"
+// @Param        is_paid        query     bool    false  "是否已支付"
+// @Param        start_time     query     string  false  "创建时间起始 (格式: 2006-01-02)"
+// @Param        end_time       query     string  false  "创建时间截止 (格式: 2006-01-02)"
+// @Param        pay_start_time query     string  false  "支付时间起始 (格式: 2006-01-02)"
+// @Param        pay_end_time   query     string  false  "支付时间截止 (格式: 2006-01-02)"
+// @Success      200            {object}  response.Response{data=[]service.OrderResponse}  "Success"
+// @Failure      500            {object}  response.Response  "Internal Server Error"
+// @Router       /api/v1/orders/search [get]
+func (h *OrderHandler) Search(c *gin.Context) {
+	var req service.SearchOrderRequest
+
+	req.OrderNo = c.Query("order_no")
+	req.StartTime = c.Query("start_time")
+	req.EndTime = c.Query("end_time")
+	req.PayStartTime = c.Query("pay_start_time")
+	req.PayEndTime = c.Query("pay_end_time")
+
+	if userIDStr := c.Query("user_id"); userIDStr != "" {
+		userID, err := strconv.ParseUint(userIDStr, 10, 32)
+		if err == nil {
+			uid := uint(userID)
+			req.UserID = &uid
+		}
+	}
+
+	if statusStr := c.Query("status"); statusStr != "" {
+		status, err := strconv.ParseInt(statusStr, 10, 8)
+		if err == nil {
+			s := int8(status)
+			req.Status = &s
+		}
+	}
+
+	if minTotalStr := c.Query("min_total"); minTotalStr != "" {
+		minTotal, err := strconv.ParseFloat(minTotalStr, 64)
+		if err == nil {
+			req.MinTotal = &minTotal
+		}
+	}
+
+	if maxTotalStr := c.Query("max_total"); maxTotalStr != "" {
+		maxTotal, err := strconv.ParseFloat(maxTotalStr, 64)
+		if err == nil {
+			req.MaxTotal = &maxTotal
+		}
+	}
+
+	if isPaidStr := c.Query("is_paid"); isPaidStr != "" {
+		isPaid := isPaidStr == "true"
+		req.IsPaid = &isPaid
+	}
+
+	result, err := h.orderService.Search(c.Request.Context(), &req)
+	if err != nil {
+		handleError(c, err)
+		return
+	}
+
+	response.Success(c, result)
+}
+
+// GetMyOrders godoc
+// @Summary      获取当前用户订单
+// @Description  获取当前登录用户的所有订单
+// @Tags         Orders
+// @Produce      json
+// @Security     BearerAuth
+// @Success      200  {object}  response.Response{data=[]service.OrderResponse}  "Success"
+// @Failure      401  {object}  response.Response  "Unauthorized - 未登录或Token无效"
+// @Failure      500  {object}  response.Response  "Internal Server Error"
+// @Router       /api/v1/orders/my [get]
+func (h *OrderHandler) GetMyOrders(c *gin.Context) {
+	userID, exists := c.Get("user_id")
+	if !exists {
+		response.Unauthorized(c, "unauthorized")
+		return
+	}
+
+	result, err := h.orderService.GetUserOrders(c.Request.Context(), userID.(uint))
+	if err != nil {
+		handleError(c, err)
+		return
+	}
+
+	response.Success(c, result)
+}

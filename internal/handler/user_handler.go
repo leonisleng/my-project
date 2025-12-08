@@ -179,6 +179,46 @@ func (h *UserHandler) List(c *gin.Context) {
 	response.Page(c, result.List, result.Total, result.Page, result.PageSize)
 }
 
+// Search godoc
+// @Summary      条件搜索用户
+// @Description  根据多个条件组合查询用户列表（不分页）
+// @Tags         Users
+// @Produce      json
+// @Param        username    query     string  false  "精确匹配用户名"
+// @Param        email       query     string  false  "精确匹配邮箱"
+// @Param        nickname    query     string  false  "模糊匹配昵称"
+// @Param        status      query     int     false  "状态筛选 (0=inactive, 1=active)"
+// @Param        start_time  query     string  false  "创建时间起始 (格式: 2006-01-02)"
+// @Param        end_time    query     string  false  "创建时间截止 (格式: 2006-01-02)"
+// @Success      200         {object}  response.Response{data=[]service.UserResponse}  "Success"
+// @Failure      500         {object}  response.Response  "Internal Server Error"
+// @Router       /api/v1/users/search [get]
+func (h *UserHandler) Search(c *gin.Context) {
+	var req service.SearchUserRequest
+
+	req.Username = c.Query("username")
+	req.Email = c.Query("email")
+	req.Nickname = c.Query("nickname")
+	req.StartTime = c.Query("start_time")
+	req.EndTime = c.Query("end_time")
+
+	if statusStr := c.Query("status"); statusStr != "" {
+		status, err := strconv.ParseInt(statusStr, 10, 8)
+		if err == nil {
+			s := int8(status)
+			req.Status = &s
+		}
+	}
+
+	result, err := h.userService.Search(c.Request.Context(), &req)
+	if err != nil {
+		handleError(c, err)
+		return
+	}
+
+	response.Success(c, result)
+}
+
 // handleError handles AppError and returns appropriate response
 func handleError(c *gin.Context, err error) {
 	if appErr, ok := err.(*apperrors.AppError); ok {

@@ -461,3 +461,90 @@ func (s *ProductService) WarmUpHotProducts(ctx context.Context) error {
 		return result, nil
 	}, 30*time.Minute)
 }
+
+// ===== 条件查询 =====
+
+// SearchProductRequest 产品条件查询请求
+type SearchProductRequest struct {
+	Name      string   `form:"name" json:"name"`             // 模糊匹配名称
+	Status    *int8    `form:"status" json:"status"`         // 状态筛选
+	MinPrice  *float64 `form:"min_price" json:"min_price"`   // 最低价格
+	MaxPrice  *float64 `form:"max_price" json:"max_price"`   // 最高价格
+	MinStock  *int     `form:"min_stock" json:"min_stock"`   // 最低库存
+	MaxStock  *int     `form:"max_stock" json:"max_stock"`   // 最高库存
+	HasStock  *bool    `form:"has_stock" json:"has_stock"`   // 是否有库存
+	StartTime string   `form:"start_time" json:"start_time"` // 创建时间起始
+	EndTime   string   `form:"end_time" json:"end_time"`     // 创建时间截止
+}
+
+// Search 按条件查询所有产品（不分页）
+func (s *ProductService) Search(ctx context.Context, req *SearchProductRequest) ([]*ProductResponse, error) {
+	var opts []repository.QueryOption
+
+	// 模糊匹配名称
+	if req.Name != "" {
+		opts = append(opts, repository.WhereLike("name", req.Name))
+	}
+
+	// 状态筛选
+	if req.Status != nil {
+		opts = append(opts, repository.WhereEqual("status", *req.Status))
+	}
+
+	// 价格范围
+	if req.MinPrice != nil {
+		opts = append(opts, repository.Where("price >= ?", *req.MinPrice))
+	}
+	if req.MaxPrice != nil {
+		opts = append(opts, repository.Where("price <= ?", *req.MaxPrice))
+	}
+
+	// 库存范围
+	if req.MinStock != nil {
+		opts = append(opts, repository.Where("stock >= ?", *req.MinStock))
+	}
+	if req.MaxStock != nil {
+		opts = append(opts, repository.Where("stock <= ?", *req.MaxStock))
+	}
+
+	// 是否有库存
+	if req.HasStock != nil {
+		if *req.HasStock {
+			opts = append(opts, repository.Where("stock > 0"))
+		} else {
+			opts = append(opts, repository.Where("stock = 0"))
+		}
+	}
+
+	// 时间范围
+	if req.StartTime != "" {
+		opts = append(opts, repository.Where("created_at >= ?", req.StartTime+" 00:00:00"))
+	}
+	if req.EndTime != "" {
+		opts = append(opts, repository.Where("created_at <= ?", req.EndTime+" 23:59:59"))
+	}
+
+	opts = append(opts, repository.OrderBy("created_at", true))
+
+	products, err := s.repo.GetAll(ctx, opts...)
+	if err != nil {
+		s.logger.Error("failed to search products", zap.Error(err))
+		return nil, apperrors.ErrDatabaseError
+	}
+
+	return toProductResponseList(products), nil
+}
+
+// GetAllActive 获取所有上架产品
+func (s *ProductService) GetAllActive(ctx context.Context) ([]*ProductResponse, error) {
+	products, err := s.repo.GetAll(ctx,
+		repository.WhereEqual("status", 1),
+		repository.OrderBy("created_at", true),
+	)
+	if err != nil {
+		s.logger.Error("failed to get active products", zap.Error(err))
+		return nil, apperrors.ErrDatabaseError
+	}
+
+	return toProductResponseList(products), nil
+}
