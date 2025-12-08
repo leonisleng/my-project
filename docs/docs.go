@@ -26,7 +26,7 @@ const docTemplate = `{
     "paths": {
         "/api/v1/users": {
             "get": {
-                "description": "Get a paginated list of users",
+                "description": "Get a paginated list of users with optional filters",
                 "produces": [
                     "application/json"
                 ],
@@ -50,6 +50,32 @@ const docTemplate = `{
                         "default": 10,
                         "description": "Page size",
                         "name": "page_size",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Search keyword (username/email/nickname)",
+                        "name": "keyword",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "Filter by status (0=inactive, 1=active)",
+                        "name": "status",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "default": "created_at",
+                        "description": "Order by field (id/username/email/created_at/updated_at)",
+                        "name": "order_by",
+                        "in": "query"
+                    },
+                    {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Order descending",
+                        "name": "desc",
                         "in": "query"
                     }
                 ],

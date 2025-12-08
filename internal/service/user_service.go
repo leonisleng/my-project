@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"go.uber.org/zap"
 	"golang.org/x/crypto/bcrypt"
@@ -43,6 +44,16 @@ type UpdateUserRequest struct {
 	Avatar   string `json:"avatar"`
 }
 
+// ListUserRequest represents the list user request with filters
+type ListUserRequest struct {
+	Page     int    `form:"page" json:"page"`
+	PageSize int    `form:"page_size" json:"page_size"`
+	Keyword  string `form:"keyword" json:"keyword"`   // search by username or email
+	Status   *int8  `form:"status" json:"status"`     // filter by status
+	OrderBy  string `form:"order_by" json:"order_by"` // order field
+	Desc     bool   `form:"desc" json:"desc"`         // order direction
+}
+
 // UserResponse represents the user response
 type UserResponse struct {
 	ID        uint   `json:"id"`
@@ -65,6 +76,15 @@ func toResponse(user *model.User) *UserResponse {
 		Status:    user.Status,
 		CreatedAt: user.CreatedAt.Format("2006-01-02 15:04:05"),
 	}
+}
+
+// toResponseList converts user models to response list
+func toResponseList(users []model.User) []*UserResponse {
+	result := make([]*UserResponse, len(users))
+	for i := range users {
+		result[i] = toResponse(&users[i])
+	}
+	return result
 }
 
 // Create creates a new user
@@ -129,7 +149,7 @@ func (s *UserService) GetByID(ctx context.Context, id uint) (*UserResponse, erro
 	}
 
 	// Cache the result
-	s.cache.Set(ctx, cacheKey, userPtr, 300) // 5 minutes
+	s.cache.Set(ctx, cacheKey, userPtr, 5*time.Minute)
 
 	return toResponse(userPtr), nil
 }
@@ -141,16 +161,22 @@ func (s *UserService) Update(ctx context.Context, id uint, req *UpdateUserReques
 		return nil, apperrors.ErrNotFound
 	}
 
+	// Update fields
+	updates := make(map[string]any)
 	if req.Nickname != "" {
+		updates["nickname"] = req.Nickname
 		user.Nickname = req.Nickname
 	}
 	if req.Avatar != "" {
+		updates["avatar"] = req.Avatar
 		user.Avatar = req.Avatar
 	}
 
-	if err := s.userRepo.Update(ctx, user); err != nil {
-		s.logger.Error("failed to update user", zap.Error(err))
-		return nil, apperrors.ErrDatabaseError
+	if len(updates) > 0 {
+		if err := s.userRepo.UpdateFields(ctx, id, updates); err != nil {
+			s.logger.Error("failed to update user", zap.Error(err))
+			return nil, apperrors.ErrDatabaseError
+		}
 	}
 
 	// Invalidate cache
@@ -163,6 +189,16 @@ func (s *UserService) Update(ctx context.Context, id uint, req *UpdateUserReques
 
 // Delete deletes a user
 func (s *UserService) Delete(ctx context.Context, id uint) error {
+	// Check if user exists
+	exists, err := s.userRepo.Exists(ctx, repository.WhereEqual("id", id))
+	if err != nil {
+		s.logger.Error("failed to check user existence", zap.Error(err))
+		return apperrors.ErrDatabaseError
+	}
+	if !exists {
+		return apperrors.ErrNotFound
+	}
+
 	if err := s.userRepo.Delete(ctx, id); err != nil {
 		s.logger.Error("failed to delete user", zap.Error(err))
 		return apperrors.ErrDatabaseError
@@ -176,18 +212,67 @@ func (s *UserService) Delete(ctx context.Context, id uint) error {
 	return nil
 }
 
-// List retrieves users with pagination
-func (s *UserService) List(ctx context.Context, page, pageSize int) ([]*UserResponse, int64, error) {
-	users, total, err := s.userRepo.List(ctx, page, pageSize)
+// List retrieves users with filters and pagination
+func (s *UserService) List(ctx context.Context, req *ListUserRequest) (*repository.PageResult[*UserResponse], error) {
+	// Build query options
+	var opts []repository.QueryOption
+
+	// Filter by keyword
+	if req.Keyword != "" {
+		opts = append(opts, repository.Where(
+			"username LIKE ? OR email LIKE ? OR nickname LIKE ?",
+			"%"+req.Keyword+"%", "%"+req.Keyword+"%", "%"+req.Keyword+"%",
+		))
+	}
+
+	// Filter by status
+	if req.Status != nil {
+		opts = append(opts, repository.WhereEqual("status", *req.Status))
+	}
+
+	// Order by
+	orderField := "created_at"
+	if req.OrderBy != "" {
+		// Whitelist allowed order fields
+		allowedFields := map[string]bool{
+			"id": true, "username": true, "email": true,
+			"created_at": true, "updated_at": true,
+		}
+		if allowedFields[req.OrderBy] {
+			orderField = req.OrderBy
+		}
+	}
+	opts = append(opts, repository.OrderBy(orderField, req.Desc))
+
+	// Get page
+	result, err := s.userRepo.GetPage(ctx, req.Page, req.PageSize, opts...)
 	if err != nil {
 		s.logger.Error("failed to list users", zap.Error(err))
-		return nil, 0, apperrors.ErrDatabaseError
+		return nil, apperrors.ErrDatabaseError
 	}
 
-	responses := make([]*UserResponse, len(users))
-	for i, user := range users {
-		responses[i] = toResponse(&user)
+	return &repository.PageResult[*UserResponse]{
+		List:     toResponseList(result.List),
+		Total:    result.Total,
+		Page:     result.Page,
+		PageSize: result.PageSize,
+	}, nil
+}
+
+// GetAll retrieves all users matching conditions (no pagination)
+func (s *UserService) GetAll(ctx context.Context, status *int8) ([]*UserResponse, error) {
+	var opts []repository.QueryOption
+
+	if status != nil {
+		opts = append(opts, repository.WhereEqual("status", *status))
+	}
+	opts = append(opts, repository.OrderBy("created_at", true))
+
+	users, err := s.userRepo.GetAll(ctx, opts...)
+	if err != nil {
+		s.logger.Error("failed to get all users", zap.Error(err))
+		return nil, apperrors.ErrDatabaseError
 	}
 
-	return responses, total, nil
+	return toResponseList(users), nil
 }

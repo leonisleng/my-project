@@ -137,32 +137,46 @@ func (h *UserHandler) Delete(c *gin.Context) {
 
 // List godoc
 // @Summary      List users
-// @Description  Get a paginated list of users
+// @Description  Get a paginated list of users with optional filters
 // @Tags         Users
 // @Produce      json
-// @Param        page       query     int  false  "Page number"   default(1)   minimum(1)
-// @Param        page_size  query     int  false  "Page size"     default(10)  minimum(1)  maximum(100)
+// @Param        page       query     int     false  "Page number"              default(1)   minimum(1)
+// @Param        page_size  query     int     false  "Page size"                default(10)  minimum(1)  maximum(100)
+// @Param        keyword    query     string  false  "Search keyword (username/email/nickname)"
+// @Param        status     query     int     false  "Filter by status (0=inactive, 1=active)"
+// @Param        order_by   query     string  false  "Order by field (id/username/email/created_at/updated_at)"  default(created_at)
+// @Param        desc       query     bool    false  "Order descending"         default(true)
 // @Success      200        {object}  response.Response{data=response.PageData{list=[]service.UserResponse}}  "Success"
 // @Failure      500        {object}  response.Response  "Internal Server Error"
 // @Router       /api/v1/users [get]
 func (h *UserHandler) List(c *gin.Context) {
-	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
-	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "10"))
+	var req service.ListUserRequest
 
-	if page < 1 {
-		page = 1
-	}
-	if pageSize < 1 || pageSize > 100 {
-		pageSize = 10
+	// Parse pagination
+	req.Page, _ = strconv.Atoi(c.DefaultQuery("page", "1"))
+	req.PageSize, _ = strconv.Atoi(c.DefaultQuery("page_size", "10"))
+
+	// Parse filters
+	req.Keyword = c.Query("keyword")
+	req.OrderBy = c.DefaultQuery("order_by", "created_at")
+	req.Desc = c.DefaultQuery("desc", "true") == "true"
+
+	// Parse status (optional)
+	if statusStr := c.Query("status"); statusStr != "" {
+		status, err := strconv.ParseInt(statusStr, 10, 8)
+		if err == nil {
+			s := int8(status)
+			req.Status = &s
+		}
 	}
 
-	users, total, err := h.userService.List(c.Request.Context(), page, pageSize)
+	result, err := h.userService.List(c.Request.Context(), &req)
 	if err != nil {
 		handleError(c, err)
 		return
 	}
 
-	response.Page(c, users, total, page, pageSize)
+	response.Page(c, result.List, result.Total, result.Page, result.PageSize)
 }
 
 // handleError handles AppError and returns appropriate response

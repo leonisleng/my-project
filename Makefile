@@ -94,6 +94,14 @@ swagger:
 	@echo "Generating swagger docs..."
 	swag init -g cmd/server/main.go -o docs
 
+# Generate wire dependency injection code (requires wire: go install github.com/google/wire/cmd/wire@latest)
+wire:
+	@echo "Generating wire code..."
+	wire ./internal/app
+
+# Generate all (swagger + wire)
+generate: swagger wire
+
 # Create a new migration file
 migrate-create:
 	@read -p "Enter migration name: " name; \
@@ -127,6 +135,8 @@ help:
 	@echo "  docker-down    - Stop services"
 	@echo "  docker-logs    - View service logs"
 	@echo "  swagger        - Generate swagger documentation"
+	@echo "  wire           - Generate wire dependency injection code"
+	@echo "  generate       - Generate all (swagger + wire)"
 	@echo "  migrate-create - Create a new migration file"
 	@echo "  migrate-up     - Run database migrations"
 	@echo "  migrate-down   - Rollback database migrations"
